@@ -1,0 +1,485 @@
+---
+title: "The Police Recruit Applicant Pool Before and After COVID-19"
+subtitle: "Evidence from Fresno, Sacramento, San Bernardino, and Santa Ana, 2016 to 2024"
+author: "Julie Diaz"
+date: "December 9, 2026"
+date-format: "MMMM D, YYYY"
+format:
+  pdf:
+    fontsize: 12pt
+    linestretch: 1.5
+    geometry: margin=1in
+    fig-cap-location: top
+    tbl-cap-location: top
+    fig-pos: "H"
+    include-in-header:
+      text: |
+        \usepackage{booktabs}
+        \usepackage{threeparttable}
+        \usepackage{float}
+        \usepackage{makecell}
+        \usepackage{titlesec}
+        \titleformat{\section}{\normalfont\Large\bfseries}{\thesection}{1em}{}
+        \titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{1em}{}
+  html:
+    embed-resources: true
+    fontsize: 12pt
+    linestretch: 1.5
+    fig-cap-location: top
+    tbl-cap-location: top
+number-sections: true
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+library(lubridate)
+library(scales)
+library(kableExtra)
+library(sandwich)
+
+## Harmonized data produced by 01_clean_harmonize.R
+apps <- read_csv("police_applications_harmonized.csv", show_col_types = FALSE) |>
+  mutate(time_applied = as.character(time_applied))
+
+theme_set(theme_minimal(base_size = 11))
+report_theme <- theme(
+  legend.position = "bottom",
+  plot.caption = element_text(hjust = 0, size = 8.5, color = "gray25"),
+  plot.title.position = "plot",
+  plot.caption.position = "plot",
+  strip.text = element_text(face = "bold", hjust = 0),
+  panel.grid.minor = element_blank()
+)
+
+## Number formatting helpers
+f0 <- function(x) comma(x, accuracy = 1)
+f1 <- function(x) number(x, accuracy = 0.1, big.mark = ",")
+p1 <- function(x) percent(x, accuracy = 0.1)
+p0 <- function(x) percent(x, accuracy = 1)
+pp <- function(x) number(abs(x) * 100, accuracy = 0.1)
+
+## Analysis window: the months in which all four departments report data
+window_start <- ymd("2019-01-01")
+window_end   <- ymd("2023-08-31")
+covid_start  <- ymd("2020-03-01")
+later_start  <- ymd("2021-03-01")
+
+phase_levels <- c("Before COVID-19", "First pandemic year", "Later pandemic period")
+phase_colors <- c("Before COVID-19" = "#7F8C8D",
+                  "First pandemic year" = "#E69F00",
+                  "Later pandemic period" = "#0072B2")
+
+win <- apps |>
+  filter(date_applied >= window_start, date_applied <= window_end) |>
+  mutate(phase = case_when(date_applied < covid_start ~ phase_levels[1],
+                           date_applied < later_start ~ phase_levels[2],
+                           TRUE ~ phase_levels[3]),
+         phase = factor(phase, levels = phase_levels),
+         stated_eth = ethnicity != "Not Stated",
+         hispanic = ethnicity == "Hispanic or Latino",
+         white = ethnicity == "White",
+         black = ethnicity == "Black",
+         asian_pi = ethnicity == "Asian or Pacific Islander")
+
+## Ethnicity comparisons leave out San Bernardino (see the Data section)
+win_eth <- win |> filter(stated_eth, department != "San Bernardino")
+win_sex <- win |> filter(sex != "Unknown")
+
+## Counts used in the text
+n_all      <- nrow(apps)
+n_win      <- nrow(win)
+n_by_dept  <- count(apps, department)
+nd         <- function(d) n_by_dept$n[n_by_dept$department == d]
+n_months   <- length(seq(window_start, floor_date(window_end, "month"), by = "month"))
+n_pre_mo   <- length(seq(window_start, covid_start %m-% months(1), by = "month"))
+n_post_mo  <- n_months - n_pre_mo
+sb_ns      <- win |> filter(department == "San Bernardino") |>
+  group_by(post = date_applied >= covid_start) |> summarise(ns = mean(!stated_eth))
+sb_ns_2023 <- mean(apps$ethnicity[apps$department == "San Bernardino" &
+                                   year(apps$date_applied) == 2023] == "Not Stated")
+fresno_unknown <- mean(apps$sex[apps$department == "Fresno"] == "Unknown")
+```
+
+```{r}
+#| label: analysis
+
+## Monthly applications by department, every month in the window (zeros filled)
+months_win <- seq(window_start, floor_date(window_end, "month"), by = "month")
+monthly <- win |>
+  count(department, year_month_applied, name = "applications") |>
+  complete(department, year_month_applied = months_win, fill = list(applications = 0)) |>
+  mutate(phase = case_when(year_month_applied < covid_start ~ phase_levels[1],
+                           year_month_applied < later_start ~ phase_levels[2],
+                           TRUE ~ phase_levels[3]),
+         phase = factor(phase, levels = phase_levels))
+
+## Average monthly applications in each period, by department and in total
+phase_means <- monthly |>
+  bind_rows(monthly |> group_by(year_month_applied, phase) |>
+              summarise(applications = sum(applications), .groups = "drop") |>
+              mutate(department = "All four departments")) |>
+  group_by(department, phase) |>
+  summarise(avg = mean(applications), .groups = "drop") |>
+  group_by(department) |>
+  mutate(change = avg / avg[phase == phase_levels[1]] - 1) |>
+  ungroup()
+
+pm <- function(d, ph, col = "avg") phase_means[[col]][phase_means$department == d &
+                                                      phase_means$phase == phase_levels[ph]]
+
+## Applicant shares by period (pooled across departments)
+shares <- bind_rows(
+  win_sex |> group_by(phase) |> summarise(value = mean(female)) |> mutate(trait = "Female"),
+  win_eth |> group_by(phase) |> summarise(value = mean(hispanic)) |> mutate(trait = "Hispanic or Latino"),
+  win_eth |> group_by(phase) |> summarise(value = mean(white)) |> mutate(trait = "White"),
+  win_eth |> group_by(phase) |> summarise(value = mean(black)) |> mutate(trait = "Black"),
+  win_eth |> group_by(phase) |> summarise(value = mean(asian_pi)) |> mutate(trait = "Asian or Pacific Islander"),
+  win |> filter(!is.na(california_zip)) |> group_by(phase) |>
+    summarise(value = mean(california_zip)) |> mutate(trait = "California zip code")
+)
+sh <- function(tr, ph) shares$value[shares$trait == tr & shares$phase == phase_levels[ph]]
+
+## Female share by department and period
+female_dept <- win_sex |>
+  group_by(department, phase) |>
+  summarise(value = mean(female), n = n(), .groups = "drop")
+fd <- function(d, ph) female_dept$value[female_dept$department == d & female_dept$phase == phase_levels[ph]]
+
+## Hispanic share by department and period
+hisp_dept <- win |> filter(stated_eth) |>
+  group_by(department, phase) |>
+  summarise(value = mean(hispanic), .groups = "drop")
+hd <- function(d, ph) hisp_dept$value[hisp_dept$department == d & hisp_dept$phase == phase_levels[ph]]
+```
+
+# Executive Summary
+
+This report examines how the number and makeup of applicants for entry-level police recruit positions changed after the COVID-19 pandemic began in March 2020. It draws on application records released by four California police departments: Fresno, Sacramento, San Bernardino, and Santa Ana. Together, these records describe `r f0(n_all)` applications submitted between 2016 and 2024. To compare the departments fairly, the main analysis focuses on January 2019 through August 2023, the period in which all four departments report data.
+
+The applicant pool did not shrink when the pandemic began. During the first pandemic year, from March 2020 through February 2021, the four departments together received an average of `r f0(pm("All four departments", 2))` applications per month, close to the `r f0(pm("All four departments", 1))` they received each month before the pandemic. The decline came later. From March 2021 through August 2023, monthly applications averaged `r f0(pm("All four departments", 3))`, `r p0(abs(pm("All four departments", 3, "change")))` below the pre-pandemic level. Sacramento accounts for most of this drop: its monthly applications fell by `r p0(abs(pm("Sacramento", 3, "change")))`. Santa Ana's fell by `r p0(abs(pm("Santa Ana", 3, "change")))`, while Fresno and San Bernardino saw smaller declines of about `r p0(abs(pm("Fresno", 3, "change")))`.
+
+The composition of the applicant pool also changed. Among applicants who reported their ethnicity in Fresno, Sacramento, and Santa Ana, the Hispanic or Latino share rose from `r p0(sh("Hispanic or Latino", 1))` before the pandemic to `r p0(sh("Hispanic or Latino", 3))` in the later pandemic period, and the White share fell from `r p0(sh("White", 1))` to `r p0(sh("White", 3))`. The share of women dipped in the first pandemic year and then rose above its pre-pandemic level, but this increase came almost entirely from San Bernardino. In Sacramento, the share of women fell. Nearly all applicants lived in California throughout the period.
+
+These results are descriptive. The pandemic coincided with other events that may have affected interest in police work, including the nationwide protests that followed the death of George Floyd in May 2020, so the changes reported here should not be read as effects of the pandemic alone. The data also have gaps: San Bernardino recorded ethnicity for few applicants before 2022, and Fresno did not record sex for many applicants. Even with these limits, the evidence points to a delayed and uneven decline in applications, concentrated in two of the four departments, alongside an applicant pool that became more Hispanic and less White. Departments planning recruitment should watch whether these patterns persist and examine why Sacramento's decline was so much larger than the others.
+
+# Data
+
+## Sources and Coverage
+
+The data come from public records requests to four California police departments. Each department provided a file listing the applications it received for its entry-level police recruit position, the job for candidates who have not yet completed a police academy. Each record represents one application and includes the date the application was received, the applicant's sex, the applicant's ethnicity, and the applicant's home zip code. The files do not include names or other identifying information.
+
+The four files differ in coverage, structure, and coding. Sacramento's and Santa Ana's records begin in January 2016 and run through late 2024. Fresno's records also begin in 2016 but end in August 2023. San Bernardino provided six workbooks covering December 2018 through September 2024, with one sheet for each monthly job posting. Because the departments cover different years, the main analysis uses the `r n_months` months from January 2019 through August 2023, when all four departments report data. This window includes `r f0(n_win)` applications: `r n_pre_mo` months before the pandemic and `r n_post_mo` months after it began.
+
+## Cleaning and Harmonization
+
+I cleaned each department's file separately in R and then appended them into a single dataset of `r f0(n_all)` applications. The final dataset contains `r f0(nd("Fresno"))` applications to Fresno, `r f0(nd("Sacramento"))` to Sacramento, `r f0(nd("San Bernardino"))` to San Bernardino, and `r f0(nd("Santa Ana"))` to Santa Ana. Every record has the same seven core variables: the date of application, the month of application, the time of application, the department, sex, ethnicity, and zip code. Several cleaning decisions shaped the final dataset.
+
+*Dates and times.* Fresno recorded dates as text with a 12-hour clock, while San Bernardino and Santa Ana stored them as Excel serial numbers. I converted all three to a standard date and a 24-hour time. Sacramento recorded only the date, so its application times are missing.
+
+*Records without application dates.* Fresno's file included 648 hiring records that list a date of hire but no application date. Because these records cannot be placed in time, I removed them.
+
+*Duplicates.* I removed exact duplicate records in Fresno and Santa Ana, where precise timestamps make true duplicates easy to identify. In San Bernardino, the same person sometimes appeared twice for the same job posting, so I kept one record for each combination of applicant and posting. A person who applied to several different postings still appears once for each, because each is a separate application. Sacramento's file has no applicant identifier or time of day, so identical rows could be different people applying on the same day; I kept them.
+
+*Sex.* Departments recorded sex as letters (M, F, U, X) or words (Male, Female, Decline to State). I grouped these into Male, Female, and Unknown. Fresno coded `r p0(fresno_unknown)` of its applicants as unknown, so analyses of sex exclude applicants whose sex is unknown.
+
+*Ethnicity.* Each department used different categories, ranging from short codes such as "HAWPACIF" to full federal definitions. I grouped them into eight categories: White, Hispanic or Latino, Black, Asian or Pacific Islander, American Indian or Alaska Native, Two or More Races, Other, and Not Stated. Asian, Filipino, and Native Hawaiian or Pacific Islander applicants are combined because not every department records them separately.
+
+*Zip codes.* I kept the first five digits of each zip code and set invalid entries to missing. I then created an indicator for whether the zip code falls in California (90001 to 96162).
+
+The most important limitation concerns San Bernardino's ethnicity data. San Bernardino left ethnicity blank for `r p0(sb_ns$ns[!sb_ns$post])` of its applicants before March 2020, compared with `r p0(sb_ns_2023)` in 2023. Because applicants who chose to report their ethnicity in the early years may not represent the full pool, comparisons of ethnicity before and after the pandemic leave out San Bernardino.
+
+## Summary Statistics
+
+```{r}
+#| label: ss-prep
+
+## Department-month panel for the summary statistics table
+dm <- win |>
+  mutate(post = if_else(date_applied >= covid_start, "Post", "Pre")) |>
+  group_by(department, year_month_applied, post) |>
+  summarise(applications = n(),
+            female = mean(female[sex != "Unknown"]),
+            hispanic = if (first(department) == "San Bernardino") NA_real_ else mean(hispanic[stated_eth]),
+            white = if (first(department) == "San Bernardino") NA_real_ else mean(white[stated_eth]),
+            black = if (first(department) == "San Bernardino") NA_real_ else mean(black[stated_eth]),
+            asian_pi = if (first(department) == "San Bernardino") NA_real_ else mean(asian_pi[stated_eth]),
+            california = mean(california_zip, na.rm = TRUE),
+            .groups = "drop")
+
+stat_row <- function(df, var, label, scale = 1, digits = 1) {
+  s <- df |> group_by(post) |>
+    summarise(Mean = mean(.data[[var]], na.rm = TRUE) * scale,
+              SD = sd(.data[[var]], na.rm = TRUE) * scale,
+              Min = min(.data[[var]], na.rm = TRUE) * scale,
+              Max = max(.data[[var]], na.rm = TRUE) * scale)
+  fmt <- function(x) formatC(x, format = "f", digits = digits, big.mark = ",")
+  pre <- s[s$post == "Pre", ]; post <- s[s$post == "Post", ]
+  tibble(Variable = label,
+         m1 = fmt(pre$Mean), s1 = fmt(pre$SD), n1 = fmt(pre$Min), x1 = fmt(pre$Max),
+         m2 = fmt(post$Mean), s2 = fmt(post$SD), n2 = fmt(post$Min), x2 = fmt(post$Max))
+}
+
+panel_a <- bind_rows(
+  stat_row(dm |> group_by(year_month_applied, post) |> summarise(applications = sum(applications), .groups = "drop"),
+           "applications", "All four departments", digits = 1),
+  map_dfr(sort(unique(dm$department)), \(d) stat_row(filter(dm, department == d), "applications", d))
+)
+panel_b <- bind_rows(
+  stat_row(dm, "female", "Female", 100),
+  stat_row(dm, "hispanic", "Hispanic or Latino", 100),
+  stat_row(dm, "white", "White", 100),
+  stat_row(dm, "black", "Black", 100),
+  stat_row(dm, "asian_pi", "Asian or Pacific Islander", 100),
+  stat_row(dm, "california", "California zip code", 100)
+)
+ss_table <- bind_rows(panel_a, panel_b)
+
+ss_a <- function(d, col) panel_a[[col]][panel_a$Variable == d]
+```
+
+@tbl-summary describes the monthly number of applications and the monthly makeup of the applicant pool, separately for the `r n_pre_mo` months before the pandemic and the `r n_post_mo` months after it began. Panel A shows that the departments differ greatly in size. Before the pandemic, San Bernardino received the most applications, an average of `r ss_a("San Bernardino", "m1")` per month, followed by Sacramento with `r ss_a("Sacramento", "m1")`, Santa Ana with `r ss_a("Santa Ana", "m1")`, and Fresno with `r ss_a("Fresno", "m1")`. Average monthly applications fell after March 2020 in every department, and they became more variable in Sacramento, where the standard deviation rose from `r ss_a("Sacramento", "s1")` to `r ss_a("Sacramento", "s2")`. That rise reflects a busy first pandemic year followed by a long decline, a pattern the Findings section examines in detail.
+
+Panel B describes the applicant pool. The average department-month drew about one-fifth of its applicants from women, and men made up the large majority of applicants in every department and period. Hispanic or Latino applicants were the largest group in both periods, and their average monthly share rose after March 2020, while the White share fell. More than nine in ten applicants listed a California zip code in both periods. The minimum and maximum values show that monthly shares vary widely. Much of this variation comes from Fresno, where about 30 applications arrive each month, so a few applicants can move a monthly share by several percentage points.
+
+```{r}
+#| label: tbl-summary
+#| tbl-cap: "Monthly Police Recruit Applications and Applicant Characteristics Before and After the Onset of COVID-19"
+
+kbl(ss_table, booktabs = TRUE, linesep = "", align = "lcccccccc",
+    col.names = c("", "Mean", "SD", "Min.", "Max.", "Mean", "SD", "Min.", "Max.")) |>
+  add_header_above(c(" " = 1, "Before COVID-19" = 4, "After COVID-19 began" = 4)) |>
+  pack_rows("Panel A: Applications per month", 1, nrow(panel_a)) |>
+  pack_rows("Panel B: Percent of applicants per department-month", nrow(panel_a) + 1, nrow(ss_table)) |>
+  kable_styling(latex_options = c("scale_down"), font_size = 10) |>
+  footnote(general = paste0(
+    "The sample covers applications for entry-level police recruit positions received from January 2019 through August 2023, the months in which all four departments report data. ",
+    "Before COVID-19 is January 2019 through February 2020 (", n_pre_mo, " months); after COVID-19 began is March 2020 through August 2023 (", n_post_mo, " months). ",
+    "In Panel A, each observation is one month, and the first row adds the four departments together. ",
+    "In Panel B, each observation is one department-month, and each value is the percent of that month's applicants with the listed characteristic. ",
+    "Female is measured among applicants whose sex is recorded. Ethnicity shares are measured among applicants who stated an ethnicity and exclude San Bernardino, which left ethnicity blank for most applicants before 2022. ",
+    "California zip code is measured among applicants with a valid five-digit zip code. ",
+    "SD is the standard deviation. Data come from public records released by the Fresno, Sacramento, San Bernardino, and Santa Ana police departments."),
+    general_title = "Notes:", threeparttable = TRUE, footnote_as_chunk = TRUE)
+```
+
+# Methods
+
+The analysis compares the applicant pool before and after the pandemic began, using March 2020 as the dividing point. Because effects on job seekers may have unfolded gradually, I split the period after March 2020 into two parts. The *first pandemic year* runs from March 2020 through February 2021, the period of stay-at-home orders and the most severe economic disruption. The *later pandemic period* runs from March 2021 through August 2023, the last month in which all four departments report data. Both are compared with the *before COVID-19* period, January 2019 through February 2020.
+
+I measure the size of the applicant pool as the number of applications a department receives in a month. Because the departments differ so much in size, I compare each department with its own pre-pandemic average and express the change as a percent. I measure the composition of the pool with the share of applicants who are women, who belong to each of the four largest ethnic groups, and who list a California zip code.
+
+To summarize these comparisons, I estimate a set of regressions. The first uses department-months and relates the natural logarithm of monthly applications to indicators for the two pandemic periods, along with a separate indicator for each department. The department indicators hold constant the fixed differences in size between departments, so the period coefficients measure the average change within a department. The remaining regressions use individual applications and relate each applicant characteristic to the same period and department indicators. These linear probability models show how much the share of applicants with each characteristic changed within the average department. I report standard errors that are robust to heteroskedasticity. The regressions describe average changes over time; they cannot separate the pandemic from other events that occurred in the same months.
+
+# Findings
+
+## The Size of the Applicant Pool
+
+The number of applications did not fall when the pandemic began, but it declined substantially beginning in 2021. @fig-time shows monthly applications to each department from 2016 through 2024. In Sacramento and Santa Ana, applications remained high through 2020, with large spikes during some months, and then fell to well below their earlier levels from 2021 onward. Sacramento's monthly applications show a downward trend even before 2020. San Bernardino and Fresno show smaller and less sustained changes. Santa Ana's applications recovered in 2024, and Sacramento's rose only modestly; neither returned to its 2019 level.
+
+```{r}
+#| label: fig-time
+#| fig-cap: "Monthly Police Recruit Applications by Department, 2016 to 2024"
+#| fig-width: 9
+#| fig-height: 6.2
+
+monthly_full <- apps |>
+  count(department, year_month_applied, name = "applications") |>
+  group_by(department) |>
+  complete(year_month_applied = seq(min(year_month_applied), max(year_month_applied), by = "month"),
+           fill = list(applications = 0)) |>
+  ## drop each department's last month, which its records cover only partly
+  filter(year_month_applied < max(year_month_applied)) |>
+  ungroup()
+
+ggplot(monthly_full, aes(x = year_month_applied, y = applications)) +
+  annotate("rect", xmin = covid_start, xmax = later_start, ymin = -Inf, ymax = Inf,
+           fill = "#E69F00", alpha = 0.15) +
+  geom_vline(xintercept = covid_start, linetype = "dashed", color = "gray30") +
+  geom_line(color = "#0072B2", linewidth = 0.5) +
+  facet_wrap(~department, ncol = 2, scales = "free_y") +
+  scale_x_date(date_breaks = "2 years", date_labels = "%Y",
+               limits = c(ymd("2016-01-01"), ymd("2024-12-01"))) +
+  scale_y_continuous(labels = label_comma(), limits = c(0, NA)) +
+  labs(subtitle = "Number of applications received each month",
+       x = NULL, y = "Applications per month",
+       caption = str_wrap(paste(
+         "Notes: Each panel shows one department, and the vertical scale differs across panels because the departments receive very different numbers of applications.",
+         "Each point is the number of police recruit applications a department received in one calendar month.",
+         "The dashed line marks March 2020, the start of the COVID-19 pandemic in California, and the shaded band marks the first pandemic year (March 2020 to February 2021).",
+         "Each line covers only the months in that department's records: Fresno's data end in August 2023, and San Bernardino's begin in December 2018. Each department's final month is omitted because its records cover that month only in part.",
+         "Data come from public records released by each police department." ), 135)) +
+  report_theme
+```
+
+@fig-change shows the central result of this report. It compares each department's average monthly applications in the two pandemic periods with its average before the pandemic. Across all four departments, applications in the first pandemic year were `r p1(abs(pm("All four departments", 2, "change")))` lower than before the pandemic, a negligible change. In the later pandemic period, they were `r p1(abs(pm("All four departments", 3, "change")))` lower. Sacramento drives the overall pattern. Its applications rose `r p1(pm("Sacramento", 2, "change"))` in the first pandemic year, to `r f0(pm("Sacramento", 2))` per month, and then fell `r p1(abs(pm("Sacramento", 3, "change")))` below their pre-pandemic level, to `r f0(pm("Sacramento", 3))` per month. Santa Ana followed the same delayed pattern on a smaller scale, with a change of `r p1(pm("Santa Ana", 2, "change"))` in the first year followed by a decline of `r p1(abs(pm("Santa Ana", 3, "change")))`. Fresno and San Bernardino, in contrast, saw declines of 10 to 12 percent that appeared in the first pandemic year and changed little afterward.
+
+```{r}
+#| label: fig-change
+#| fig-cap: "Change in Average Monthly Applications Relative to Before COVID-19, by Department"
+#| fig-width: 9
+#| fig-height: 5
+
+dept_order <- c("All four departments", "Sacramento", "Santa Ana", "San Bernardino", "Fresno")
+phase_means |>
+  filter(phase != phase_levels[1]) |>
+  mutate(department = factor(department, levels = rev(dept_order))) |>
+  ggplot(aes(x = change, y = department, fill = phase)) +
+  geom_col(position = position_dodge2(width = 0.75, reverse = TRUE), width = 0.7) +
+  geom_vline(xintercept = 0, color = "gray30") +
+  geom_text(aes(label = percent(change, accuracy = 0.1),
+                hjust = if_else(change >= 0, -0.15, 1.15)),
+            position = position_dodge2(width = 0.75, reverse = TRUE), size = 3.2) +
+  scale_x_continuous(labels = label_percent(), limits = c(-0.75, 0.25)) +
+  scale_fill_manual(values = phase_colors[2:3], name = NULL) +
+  labs(subtitle = "Percent change in average monthly applications compared with January 2019 to February 2020",
+       x = "Percent change in average monthly applications", y = NULL,
+       caption = str_wrap(paste(
+         "Notes: Each bar compares a department's average number of applications per month in a pandemic period with its average per month before the pandemic (January 2019 to February 2020).",
+         "The first pandemic year is March 2020 to February 2021, and the later pandemic period is March 2021 to August 2023.",
+         "Negative values mean fewer applications than before the pandemic.",
+         "The top row adds the four departments together before computing the change, so larger departments carry more weight.",
+         "Data come from public records released by each police department." ), 135)) +
+  report_theme +
+  theme(panel.grid.major.y = element_blank())
+```
+
+## The Composition of the Applicant Pool
+
+```{r}
+#| label: regressions
+
+hc <- function(m) sqrt(diag(vcovHC(m, type = "HC1")))
+fit <- function(formula, data) {
+  m <- lm(formula, data = data)
+  k <- c("earlyTRUE", "laterTRUE")
+  list(b = coef(m)[k], se = hc(m)[k], n = nobs(m))
+}
+ind <- function(df) df |> mutate(early = phase == phase_levels[2], later = phase == phase_levels[3])
+
+reg_month <- monthly |> filter(applications > 0) |> ind()
+
+models <- list(
+  "Log monthly applications" = fit(log(applications) ~ early + later + department, reg_month),
+  "Female" = fit(female ~ early + later + department, ind(win_sex)),
+  "Hispanic or Latino" = fit(hispanic ~ early + later + department, ind(win_eth)),
+  "White" = fit(white ~ early + later + department, ind(win_eth)),
+  "California zip code" = fit(california_zip ~ early + later + department, ind(filter(win, !is.na(california_zip))))
+)
+pre_means <- c(mean(log(reg_month$applications[!reg_month$early & !reg_month$later])),
+               mean(win_sex$female[win_sex$phase == phase_levels[1]]),
+               mean(win_eth$hispanic[win_eth$phase == phase_levels[1]]),
+               mean(win_eth$white[win_eth$phase == phase_levels[1]]),
+               mean(win$california_zip[win$phase == phase_levels[1]], na.rm = TRUE))
+
+stars <- function(b, se) {
+  p <- 2 * pnorm(-abs(b / se))
+  case_when(p < 0.01 ~ "***", p < 0.05 ~ "**", p < 0.1 ~ "*", TRUE ~ "")
+}
+cell_b <- function(m, i) paste0(formatC(m$b[i], format = "f", digits = 3), stars(m$b[i], m$se[i]))
+cell_se <- function(m, i) paste0("(", formatC(m$se[i], format = "f", digits = 3), ")")
+
+reg_table <- tibble(
+  ` ` = c("First pandemic year", "", "Later pandemic period", "",
+          "Department indicators", "Mean before COVID-19", "Observations"),
+  !!!map(models, \(m) c(cell_b(m, 1), cell_se(m, 1), cell_b(m, 2), cell_se(m, 2),
+                        "Yes", "", f0(m$n)))
+)
+reg_table[6, -1] <- as.list(c(formatC(pre_means[1], format = "f", digits = 2),
+                              formatC(pre_means[-1], format = "f", digits = 3)))
+
+rb <- function(model, i) models[[model]]$b[i]
+```
+
+The applicant pool became more Hispanic and less White after the pandemic began. @fig-composition compares the share of applicants with each characteristic across the three periods. Among applicants to Fresno, Sacramento, and Santa Ana who stated an ethnicity, the Hispanic or Latino share was `r p1(sh("Hispanic or Latino", 1))` before the pandemic, `r p1(sh("Hispanic or Latino", 2))` in the first pandemic year, and `r p1(sh("Hispanic or Latino", 3))` in the later pandemic period. Over the same periods, the White share fell from `r p1(sh("White", 1))` to `r p1(sh("White", 2))` and then to `r p1(sh("White", 3))`. The Black share and the Asian or Pacific Islander share changed by less than two percentage points. The increase in Hispanic applicants appears in each of the three departments: in Santa Ana, for example, the Hispanic share rose from `r p1(hd("Santa Ana", 1))` to `r p1(hd("Santa Ana", 3))`. The share of applicants with a California zip code stayed above 90 percent in every period, so the pandemic did not noticeably widen the geographic reach of these departments.
+
+```{r}
+#| label: fig-composition
+#| fig-cap: "Composition of the Police Recruit Applicant Pool Before and After the Onset of COVID-19"
+#| fig-width: 9
+#| fig-height: 5
+
+trait_order <- c("Female", "Hispanic or Latino", "White", "Black",
+                 "Asian or Pacific Islander", "California zip code")
+shares |>
+  mutate(trait = factor(trait, levels = rev(trait_order))) |>
+  ggplot(aes(x = value, y = trait, color = phase)) +
+  geom_line(aes(group = trait), color = "gray75", linewidth = 1) +
+  geom_point(size = 3.2) +
+  scale_x_continuous(labels = label_percent(), limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  scale_color_manual(values = phase_colors, name = NULL) +
+  labs(subtitle = "Percent of applicants with each characteristic, January 2019 to August 2023",
+       x = "Percent of applicants", y = NULL,
+       caption = str_wrap(paste(
+         "Notes: Each point shows the percent of applications in a period that have the listed characteristic.",
+         "Before COVID-19 is January 2019 to February 2020, the first pandemic year is March 2020 to February 2021, and the later pandemic period is March 2021 to August 2023.",
+         "Female is measured among applicants whose sex is recorded, in all four departments.",
+         "Ethnicity shares are measured among applicants who stated an ethnicity in Fresno, Sacramento, and Santa Ana; San Bernardino is excluded because it left ethnicity blank for most applicants before 2022.",
+         "California zip code is measured among applicants with a valid zip code.",
+         "Data come from public records released by each police department." ), 135)) +
+  report_theme
+```
+
+The share of women among applicants first fell and then rose, but this pattern was driven by a single department. Across all four departments, women made up `r p1(sh("Female", 1))` of applicants before the pandemic, `r p1(sh("Female", 2))` in the first pandemic year, and `r p1(sh("Female", 3))` in the later period. @fig-female shows that these changes differ sharply by department. In San Bernardino, the share of women rose from `r p1(fd("San Bernardino", 1))` before the pandemic to `r p1(fd("San Bernardino", 3))` in the later period. Because San Bernardino received the most applications in the later period, its increase raises the overall average. In Sacramento, by contrast, the share of women fell from `r p1(fd("Sacramento", 1))` to `r p1(fd("Sacramento", 3))`. In Fresno, it rose from `r p1(fd("Fresno", 1))` to `r p1(fd("Fresno", 3))`, and in Santa Ana it stayed near 14 percent. Because the departments moved in different directions, the data do not show a common pandemic-era shift in the share of women applying.
+
+```{r}
+#| label: fig-female
+#| fig-cap: "Share of Applicants Who Are Women, by Department and Period"
+#| fig-width: 9
+#| fig-height: 4.6
+
+female_dept |>
+  mutate(department = factor(department, levels = c("San Bernardino", "Sacramento", "Fresno", "Santa Ana"))) |>
+  ggplot(aes(x = department, y = value, fill = phase)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_text(aes(label = percent(value, accuracy = 1)), position = position_dodge(width = 0.8),
+            vjust = -0.4, size = 3.2) +
+  scale_y_continuous(labels = label_percent(), limits = c(0, 0.4), expand = c(0, 0)) +
+  scale_fill_manual(values = phase_colors, name = NULL) +
+  labs(subtitle = "Percent of applicants who are women, among applicants whose sex is recorded",
+       x = NULL, y = "Percent of applicants who are women",
+       caption = str_wrap(paste(
+         "Notes: Each bar shows the percent of a department's applications in a period that came from women.",
+         "Before COVID-19 is January 2019 to February 2020, the first pandemic year is March 2020 to February 2021, and the later pandemic period is March 2021 to August 2023.",
+         "Applicants whose sex is unknown or not stated are excluded; this affects Fresno most, where sex is unknown for about 40 percent of applicants.",
+         "Data come from public records released by each police department." ), 135)) +
+  report_theme +
+  theme(panel.grid.major.x = element_blank())
+```
+
+@tbl-regression confirms these patterns after accounting for fixed differences between departments. Column 1 shows that, within the average department, monthly applications were about `r p0(abs(exp(rb("Log monthly applications", 1)) - 1))` lower in the first pandemic year than before the pandemic, a difference that is not statistically significant, and about `r p0(abs(exp(rb("Log monthly applications", 2)) - 1))` lower in the later pandemic period, a difference that is statistically significant. Column 3 shows that the Hispanic or Latino share rose by `r pp(rb("Hispanic or Latino", 2))` percentage points in the later period, and column 4 shows that the White share fell by `r pp(rb("White", 2))` percentage points. Column 2 shows that the share of women rose by `r pp(rb("Female", 2))` percentage points in the later period, but @fig-female shows that this average combines a large increase in San Bernardino with a decrease in Sacramento.
+
+```{r}
+#| label: tbl-regression
+#| tbl-cap: "Changes in the Size and Composition of the Applicant Pool Within Departments After the Onset of COVID-19"
+
+kbl(reg_table, booktabs = TRUE, linesep = "", align = "lccccc",
+    col.names = c("", "(1)", "(2)", "(3)", "(4)", "(5)")) |>
+  add_header_above(c(" " = 1, "Log monthly\napplications" = 1, "Female" = 1,
+                     "Hispanic\nor Latino" = 1, "White" = 1, "California\nzip code" = 1)) |>
+  row_spec(4, extra_latex_after = "\\midrule") |>
+  kable_styling(font_size = 10) |>
+  footnote(general = paste(
+    "Each column reports a separate linear regression of the outcome named in the column heading on indicators for the first pandemic year (March 2020 to February 2021) and the later pandemic period (March 2021 to August 2023), with one indicator for each department.",
+    "The omitted period is January 2019 to February 2020.",
+    "In column 1, each observation is one department-month, and a coefficient of b corresponds to a change in monthly applications of about 100 x (exp(b) - 1) percent.",
+    "In columns 2 to 5, each observation is one application, and coefficients are changes in the probability that an applicant has the characteristic.",
+    "Column 2 excludes applicants whose sex is unknown. Columns 3 and 4 exclude applicants who did not state an ethnicity and all San Bernardino applicants. Column 5 excludes applicants without a valid zip code.",
+    "Mean before COVID-19 is the average outcome from January 2019 to February 2020.",
+    "Heteroskedasticity-robust standard errors are in parentheses. * p < 0.1, ** p < 0.05, *** p < 0.01.",
+    "Data come from public records released by the Fresno, Sacramento, San Bernardino, and Santa Ana police departments."),
+    general_title = "Notes:", threeparttable = TRUE, footnote_as_chunk = TRUE)
+```
+
+# Conclusion
+
+This report finds that the police recruit applicant pool in four California cities changed after the onset of COVID-19, but not immediately and not evenly. Applications held steady during the first pandemic year and then fell by about `r p0(abs(pm("All four departments", 3, "change")))` from March 2021 through August 2023. Most of the decline came from Sacramento and Santa Ana. At the same time, the applicant pool became more Hispanic and less White, while the share of women rose in San Bernardino and fell in Sacramento.
+
+These findings have several limitations. The comparison is descriptive, and the pandemic period overlaps with other events that may have changed interest in police work, especially the protests following the death of George Floyd in May 2020 and the public debate about policing that followed. Changes in hiring plans, such as a department opening fewer recruitment periods, could also reduce applications without any change in interest. Sacramento's applications were already falling before 2020, so part of its later decline may continue an earlier trend. The data also have gaps: San Bernardino recorded ethnicity for few applicants before 2022, Fresno did not record sex for about two in five applicants, and Sacramento did not record application times.
+
+Several extensions would strengthen this analysis. First, adding records on recruitment schedules and hiring targets would show whether the decline reflects fewer job openings or fewer interested candidates. Second, comparing these departments with departments outside California, or with other public sector jobs, would help separate the effect of the pandemic from changes specific to policing. Third, the zip codes could be linked to census data on local income and unemployment, which would show whether applicants increasingly came from areas hit hardest by the pandemic's economic effects. Finally, following applicants through the hiring process would reveal whether the changes in the applicant pool carried through to the officers who were eventually hired.
